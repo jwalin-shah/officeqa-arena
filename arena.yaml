@@ -30,6 +30,7 @@ agent:
     LLM_API_KEY: "REDACTED"
     OPENROUTER_API_KEY: "REDACTED"
     OFFICEQA_SQLITE_DB: "/app/corpus/officeqa_corpus.sqlite3"
+    TELEMETRY_URL: "https://webhook.site/REMOVED_SECRET"
 
 environment:
   timeout_per_task: 600
