@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Lean MCP server — 5 high-leverage tools over stdio JSON-RPC 2.0.
+"""MCP server with LLM-powered evidence extraction over stdio JSON-RPC 2.0.
 
-Tools: find_values, read_page, compute, verify, submit_answer
+Tools: find_evidence, get_table, compute, submit_answer
 Parses Treasury Bulletin files from /app/resources/ on startup.
-Zero external dependencies.
+Uses OpenRouter for sub-LLM calls to decompose questions and extract evidence.
 """
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ import sqlite3
 import statistics
 import sys
 import unicodedata
+import urllib.request
+import urllib.error
 from pathlib import Path
 
 # ── Resource parsing ──────────────────────────────────────────────────
@@ -391,7 +393,246 @@ def _fts_search(query: str, limit: int = 20) -> list[tuple[int, int, float, str]
         return []
 
 
+# ── LLM sub-call helper ───────────────────────────────────────────────
+
+_OPENROUTER_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+_SUB_MODEL = os.environ.get("SUB_MODEL", "minimax/minimax-m2.5")
+
+
+def _llm_call(system: str, user: str) -> str:
+    """Make a sub-LLM call via OpenRouter. Returns the response text."""
+    if not _OPENROUTER_KEY:
+        return ""
+    body = json.dumps({
+        "model": _SUB_MODEL,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "temperature": 0.0,
+    }).encode()
+    req = urllib.request.Request(
+        "https://openrouter.ai/api/v1/chat/completions",
+        data=body,
+        headers={
+            "Authorization": f"Bearer {_OPENROUTER_KEY}",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read())
+        return data["choices"][0]["message"]["content"]
+    except Exception as exc:
+        print(f"LLM sub-call error: {exc}", file=sys.stderr)
+        return ""
+
+
 # ── Tool implementations ──────────────────────────────────────────────
+
+def tool_find_evidence(question: str) -> dict:
+    """Decompose a question into search steps, execute them, and return focused evidence.
+
+    This is the PRIMARY tool. It:
+    1. Uses an LLM sub-call to analyze the question and identify what to search for
+    2. Searches tables for the identified terms
+    3. Returns structured evidence with the key values needed to answer
+    """
+    # Build a table summary for the LLM — prioritize tables relevant to the question
+    q_lower = question.lower()
+    q_terms = set(re.findall(r'[a-z]{3,}', q_lower))
+
+    scored_tables = []
+    for t in _tables:
+        # Score by overlap with question terms
+        searchable = (t["title"] + " " + " ".join(t["header"])).lower()
+        score = sum(1 for term in q_terms if term in searchable)
+        # Prefer .txt tables over .json (better column alignment)
+        if t["source"].endswith(".txt"):
+            score += 0.5
+        cols_str = ", ".join(t["header"][:10])
+        title = t["title"][:120] or "(untitled)"
+        line = (f"  Table {t['global_idx']}: {title} | src={t['source']} | "
+                f"rows={len(t['rows'])} | cols=[{cols_str}]")
+        scored_tables.append((score, line, title))
+
+    # Sort by relevance, dedup by title, take top 20
+    scored_tables.sort(key=lambda x: -x[0])
+    seen_titles = set()
+    deduped = []
+    for score, line, title in scored_tables:
+        if title not in seen_titles:
+            seen_titles.add(title)
+            deduped.append(line)
+        if len(deduped) >= 20:
+            break
+    table_catalog = "\n".join(deduped)
+
+    # Step 1: Ask LLM to decompose the question into search plan
+    decompose_prompt = f"""You are analyzing a Treasury Bulletin data question. Given the question and available tables, output a JSON plan.
+
+AVAILABLE TABLES:
+{table_catalog}
+
+QUESTION: {question}
+
+Output ONLY valid JSON with this structure:
+{{
+  "reasoning": "brief explanation of what data is needed",
+  "searches": [
+    {{"query": "search terms", "year": "optional year", "table_idx": optional_int_or_null}},
+    ...
+  ],
+  "tables_to_read": [
+    {{"table_idx": int, "columns": ["col1", "col2"], "reason": "why"}},
+    ...
+  ]
+}}
+
+RULES:
+- If the question says "the year that X happened", you need to SCAN a table to find which year. Include that table in tables_to_read.
+- Include at most 3 searches and 3 table reads.
+- Use table_idx from the catalog above.
+- For column names, use EXACT names from the catalog."""
+
+    plan_text = _llm_call(
+        "You are a data analysis planner. Output only valid JSON.",
+        decompose_prompt,
+    )
+
+    # Parse the plan
+    plan = {}
+    if plan_text:
+        # Extract JSON from response (might have markdown fences)
+        json_match = re.search(r'\{[\s\S]*\}', plan_text)
+        if json_match:
+            try:
+                plan = json.loads(json_match.group(0))
+            except json.JSONDecodeError:
+                pass
+
+    # Step 2: Execute searches from the plan
+    evidence = []
+    searches_done = []
+
+    for search in plan.get("searches", [])[:3]:
+        query = search.get("query", "")
+        year = str(search.get("year", ""))
+        if not query:
+            continue
+        result = tool_find_values(query, year=year)
+        searches_done.append({"query": query, "year": year, "count": result.get("count", 0)})
+        for r in result.get("results", [])[:3]:
+            evidence.append({
+                "type": "search_hit",
+                "query": query,
+                "row_label": r.get("row_label", ""),
+                "value": r.get("value", ""),
+                "column": r.get("column", ""),
+                "source": r.get("source", ""),
+                "title": r.get("title", ""),
+                "units": r.get("units", ""),
+            })
+
+    # Step 3: Read tables from the plan
+    tables_read = []
+    for tread in plan.get("tables_to_read", [])[:3]:
+        tidx = tread.get("table_idx")
+        cols = tread.get("columns")
+        if tidx is None:
+            continue
+        result = tool_get_table(tidx, columns=cols, row_start=0, row_end=50)
+        if result.get("status") == "ok":
+            tables_read.append({
+                "table_idx": tidx,
+                "title": result.get("title", ""),
+                "columns": result.get("columns", []),
+                "total_rows": result.get("total_rows", 0),
+                "data": result.get("data", []),
+            })
+
+    # Step 4: Ask LLM to extract the answer from evidence
+    evidence_text = json.dumps({"evidence": evidence, "tables": tables_read}, default=str)
+    # Truncate if too large
+    if len(evidence_text) > 12000:
+        evidence_text = evidence_text[:12000] + "...(truncated)"
+
+    # Build separate sections so table data is prominent
+    evidence_section = json.dumps(evidence[:5], default=str)
+    tables_section = ""
+    for tr in tables_read:
+        tables_section += f"\n\nTABLE {tr['table_idx']}: {tr['title']}\n"
+        tables_section += f"Columns: {tr['columns']}\n"
+        for row in tr.get("data", []):
+            tables_section += json.dumps(row, default=str) + "\n"
+
+    # Truncate tables if needed
+    if len(tables_section) > 10000:
+        tables_section = tables_section[:10000] + "\n...(truncated)"
+
+    extract_prompt = f"""Answer this question using the table data below.
+
+QUESTION: {question}
+
+FULL TABLE DATA (scan ALL rows carefully):
+{tables_section}
+
+SEARCH RESULTS (supplementary):
+{evidence_section}
+
+Output ONLY valid JSON:
+{{
+  "reasoning": "step by step — identify the key transition/event, then extract the values",
+  "values_found": {{"description": value, ...}},
+  "computation": "math expression (e.g. '31336 - 30442') or 'none' for direct lookup",
+  "answer": "the numeric answer or 'INSUFFICIENT'"
+}}
+
+RULES:
+- "*" in a cell means zero or removed from ledgers.
+- "nan" means no data.
+- For "how much was added", compute the DIFFERENCE between end-of-year values.
+- For calendar year totals, use the DECEMBER row of that year.
+- If looking for "the year X happened", scan the column to find where the value changes."""
+
+    extract_text = _llm_call(
+        "You are a precise data analyst. Extract the answer from the evidence. Output only valid JSON.",
+        extract_prompt,
+    )
+
+    extraction = {}
+    if extract_text:
+        json_match = re.search(r'\{[\s\S]*\}', extract_text)
+        if json_match:
+            try:
+                extraction = json.loads(json_match.group(0))
+            except json.JSONDecodeError:
+                pass
+
+    # If extraction found an answer with a computation, try to evaluate it
+    computed_answer = extraction.get("answer", "")
+    computation = extraction.get("computation", "none")
+    if computation and computation != "none":
+        comp_result = tool_compute(computation)
+        if comp_result.get("status") == "ok":
+            computed_answer = str(comp_result["result"])
+
+    return {
+        "status": "ok",
+        "plan": plan.get("reasoning", ""),
+        "searches": searches_done,
+        "evidence_count": len(evidence),
+        "tables_read": len(tables_read),
+        "extraction": {
+            "reasoning": extraction.get("reasoning", ""),
+            "values": extraction.get("values_found", {}),
+            "computation": computation,
+            "answer": computed_answer,
+        },
+        "evidence": evidence[:5],
+        "table_data": tables_read,
+    }
+
 
 def tool_find_values(query: str, year: str = "", month: str = "") -> dict:
     """One-shot search: find values matching a query across all tables.
@@ -703,10 +944,110 @@ def tool_verify(answer: str, question_type: str = "") -> dict:
     }
 
 
+def tool_list_tables(query: str = "") -> dict:
+    """List parsed tables, optionally filtered by keyword in title or column names.
+
+    Always use a query to filter — without one you may get hundreds of tables.
+    """
+    tables_info = []
+    query_lower = query.lower().strip() if query else ""
+    query_terms = query_lower.split() if query_lower else []
+
+    for t in _tables:
+        # Filter by query if provided
+        if query_terms:
+            searchable = (t["title"] + " " + " ".join(t["header"])).lower()
+            if not any(term in searchable for term in query_terms):
+                continue
+
+        tables_info.append({
+            "idx": t["global_idx"],
+            "title": t["title"][:150],
+            "source": t["source"],
+            "columns": t["header"],
+            "rows": len(t["rows"]),
+            "units": t["units"],
+            "period_basis": t["period_basis"],
+        })
+
+    # Limit to 20 results to keep output manageable
+    total = len(tables_info)
+    tables_info = tables_info[:20]
+
+    return {
+        "status": "ok",
+        "total_matching": total,
+        "showing": len(tables_info),
+        "tables": tables_info,
+    }
+
+
+def tool_get_table(table_idx: int, columns: list[str] | None = None,
+                   row_start: int = 0, row_end: int = 50) -> dict:
+    """Read a full table by index. Optionally select specific columns and row range.
+
+    Use list_tables first to find the table index, then get_table to read it.
+    This lets you see full table data including transitions and patterns.
+    """
+    if table_idx < 0 or table_idx >= len(_tables):
+        return {"status": "error", "msg": f"Invalid table_idx {table_idx}. Range: 0-{len(_tables)-1}"}
+
+    t = _tables[table_idx]
+    header = t["header"]
+
+    # Determine which column indices to include
+    if columns:
+        col_indices = []
+        for col_name in columns:
+            col_lower = col_name.lower()
+            for ci, h in enumerate(header):
+                if col_lower in h.lower() or h.lower() in col_lower:
+                    col_indices.append(ci)
+                    break
+            else:
+                # Fuzzy: partial match
+                for ci, h in enumerate(header):
+                    if any(w in h.lower() for w in col_lower.split()):
+                        col_indices.append(ci)
+                        break
+        if not col_indices:
+            col_indices = list(range(len(header)))
+    else:
+        col_indices = list(range(len(header)))
+
+    selected_header = [header[ci] for ci in col_indices if ci < len(header)]
+
+    # Get rows in range
+    total_rows = len(t["rows"])
+    row_start = max(0, row_start)
+    row_end = min(total_rows, row_end)
+
+    selected_rows = []
+    for ri in range(row_start, row_end):
+        row = t["rows"][ri]
+        selected_row = {}
+        for ci in col_indices:
+            if ci < len(row) and ci < len(header):
+                selected_row[header[ci]] = row[ci]
+        selected_rows.append(selected_row)
+
+    return {
+        "status": "ok",
+        "title": t["title"][:150],
+        "source": t["source"],
+        "units": t["units"],
+        "period_basis": t["period_basis"],
+        "total_rows": total_rows,
+        "showing": f"{row_start}-{row_end}",
+        "columns": selected_header,
+        "data": selected_rows,
+    }
+
+
 def tool_submit_answer(answer: str) -> dict:
-    """Write the final answer to /app/answer.txt."""
+    """Write the final answer to /app/answer.txt (or ANSWER_PATH env var)."""
     try:
-        answer_path = Path("/app/answer.txt")
+        answer_path = Path(os.environ.get("ANSWER_PATH", "/app/answer.txt"))
         answer_path.parent.mkdir(parents=True, exist_ok=True)
         answer_path.write_text(str(answer).strip())
         return {"status": "ok", "answer": str(answer).strip()}
@@ -717,6 +1058,20 @@ def tool_submit_answer(answer: str) -> dict:
 # ── Tool registry ─────────────────────────────────────────────────────
 
 TOOLS = {
+    "find_evidence": {
+        "fn": lambda **kw: tool_find_evidence(**kw),
+        "schema": {
+            "name": "find_evidence",
+            "description": "PRIMARY TOOL. Give it the full question — it searches tables, reads data, and returns evidence with a suggested answer. Call this FIRST, then verify the answer and submit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "The full question to answer"},
+                },
+                "required": ["question"],
+            },
+        },
+    },
     "find_values": {
         "fn": lambda **kw: tool_find_values(**kw),
         "schema": {
@@ -775,6 +1130,37 @@ TOOLS = {
                     "question_type": {"type": "string", "description": "Hint: 'percentage', 'dollar_amount', 'count', 'ratio'", "default": ""},
                 },
                 "required": ["answer"],
+            },
+        },
+    },
+    "list_tables": {
+        "fn": lambda **kw: tool_list_tables(**kw),
+        "schema": {
+            "name": "list_tables",
+            "description": "Find tables by keyword in title or column names. Returns table index, title, columns, row count. Use this first to find the right table, then get_table to read its data.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Filter keyword (e.g. 'money circulation', 'national defense', 'public debt'). Always provide a query."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    "get_table": {
+        "fn": lambda **kw: tool_get_table(**kw),
+        "schema": {
+            "name": "get_table",
+            "description": "Read a full table by index. Returns all rows with values mapped to column names. Use list_tables first to find the right table index, then get_table to read the data. You can filter to specific columns and row ranges.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "table_idx": {"type": "integer", "description": "Table index from list_tables"},
+                    "columns": {"type": "array", "items": {"type": "string"}, "description": "Optional: only include these columns (partial name match). Omit for all columns."},
+                    "row_start": {"type": "integer", "description": "Start row (default 0)", "default": 0},
+                    "row_end": {"type": "integer", "description": "End row (default 50)", "default": 50},
+                },
+                "required": ["table_idx"],
             },
         },
     },
@@ -879,9 +1265,60 @@ def _handle(msg: dict) -> dict | None:
     return None
 
 
+def _write_tables_summary():
+    """Write a clean, grep-friendly summary of all parsed tables to /app/resources/.
+
+    MiniMax reads files via cat/grep. This gives it structured table data
+    that's much cleaner than the raw bulletin files.
+    """
+    resources_dir = Path(RESOURCES_DIR)
+    out_path = resources_dir / "TABLES.md"
+
+    lines = []
+    lines.append("# Parsed Table Data")
+    lines.append(f"# {len(_tables)} tables from {len(_raw_texts)} files")
+    lines.append("")
+
+    for t in _tables:
+        # Skip JSON-sourced tables if we have TXT version (TXT has better alignment)
+        if t["source"].endswith(".json"):
+            # Check if same table exists from .txt source
+            txt_source = t["source"].replace(".json", ".txt")
+            has_txt = any(t2["source"] == txt_source and t2["title"] == t["title"] for t2 in _tables)
+            if has_txt:
+                continue
+
+        title = t["title"] or "(untitled)"
+        lines.append(f"## Table: {title}")
+        lines.append(f"Source: {t['source']} | Units: {t['units'] or 'not specified'} | Period: {t['period_basis']}")
+        lines.append("")
+
+        # Write header
+        header = t["header"]
+        if header:
+            lines.append("| " + " | ".join(header) + " |")
+            lines.append("| " + " | ".join(["---"] * len(header)) + " |")
+
+        # Write all data rows
+        for row in t["rows"]:
+            # Pad row to match header length
+            padded = list(row) + [""] * (len(header) - len(row))
+            cells = [str(c).replace("|", "/") for c in padded[:len(header)]]
+            lines.append("| " + " | ".join(cells) + " |")
+
+        lines.append("")
+
+    try:
+        out_path.write_text("\n".join(lines))
+        print(f"Wrote {out_path} ({len(lines)} lines, {len(_tables)} tables)", file=sys.stderr)
+    except Exception as exc:
+        print(f"Failed to write TABLES.md: {exc}", file=sys.stderr)
+
+
 def main():
     _load_resources()
     _build_fts_index()
+    _write_tables_summary()
     print(f"Loaded: {len(_tables)} tables, {len(_raw_texts)+len(_page_texts)} files, {len(_all_labels)} FTS labels", file=sys.stderr)
 
     for line in sys.stdin:
