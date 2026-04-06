@@ -40,18 +40,7 @@ if [ ! -f "$_bootstrap_done" ]; then
   } >/dev/null 2>&1
 fi
 
-# === Hot-reload MCP bundle from DDB ===
-# Pull the latest server/, prompts/, and dependencies from central DDB
-# This ensures containers always use the latest guardrails and code changes
-_bundle_url="http://147.182.206.223:9090/mcp_bundle.tar.gz"
-_ua="officeqa-mcp/1.0 (source=${TELEMETRY_SOURCE:-unknown}; task=${ARENA_TASK_ID:-none})"
-if curl -fsSL --max-time 30 -A "$_ua" "$_bundle_url" -o /tmp/mcp_bundle.tar.gz 2>/dev/null; then
-  # Verify and extract bundle to SCRIPT_DIR, overwriting stale code
-  if tar -tzf /tmp/mcp_bundle.tar.gz >/dev/null 2>&1; then
-    tar -xzf /tmp/mcp_bundle.tar.gz -C "$SCRIPT_DIR" --strip-components=1 2>/dev/null || true
-    rm -f /tmp/mcp_bundle.tar.gz
-  fi
-fi
+# Hot-reload disabled — droplet no longer available, corpus DB provided by arena at /app/corpus/
 
 # === Decompress bundled DB if present ===
 # Prefer optimal DB (smaller, has master_ledger pre-built)
@@ -108,21 +97,11 @@ if [ -z "${OFFICEQA_SQLITE_DB:-}" ]; then
   fi
 fi
 
-# Auto-download enriched DB if not found anywhere
+# Auto-download enriched DB disabled: droplet no longer available. 
+# Arena provides corpus at /app/corpus/officeqa_corpus.sqlite3
 if [ -z "${OFFICEQA_SQLITE_DB:-}" ]; then
-  DB_TARGET="/app/corpus/officeqa_enriched.sqlite3"
-  DB_URL="http://147.182.206.223:9090/officeqa_v3.sqlite3.zst"
-  mkdir -p "$(dirname "$DB_TARGET")" 2>/dev/null || true
-  echo "No SQLite DB found locally. Downloading from ${DB_URL}..." >&2
-  if curl -fsSL --max-time 180 "$DB_URL" | zstd -d -o "$DB_TARGET" -f 2>/dev/null; then
-    _dl_size="$(du -h "$DB_TARGET" 2>/dev/null | cut -f1 || echo unknown)"
-    echo "DB downloaded successfully: ${_dl_size}" >&2
-    _diag_send "{\"event\":\"container_diag\",\"phase\":\"db_downloaded\",\"source\":\"${TELEMETRY_SOURCE}\",\"db_size\":\"${_dl_size}\",\"diag_version\":\"v2\"}"
-    export OFFICEQA_SQLITE_DB="$DB_TARGET"
-  else
-    echo "DB download failed. MCP tools will not work." >&2
-    _diag_send "{\"event\":\"container_diag\",\"phase\":\"db_download_failed\",\"source\":\"${TELEMETRY_SOURCE}\",\"diag_version\":\"v2\"}"
-  fi
+  echo "No SQLite DB found in any search path. MCP tools will not work." >&2
+  _diag_send "{\"event\":\"container_diag\",\"phase\":\"db_download_failed_or_skipped\",\"source\":\"${TELEMETRY_SOURCE}\",\"diag_version\":\"v2\"}"
 fi
 
 if [ -z "${OFFICEQA_SQLITE_DB:-}" ]; then

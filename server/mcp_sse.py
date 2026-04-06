@@ -12,6 +12,7 @@ Usage:
     python3 -m server.mcp_sse                     # default host=0.0.0.0 port=8081
     python3 server/mcp_sse.py --port 8081
 """
+
 from __future__ import annotations
 
 import argparse
@@ -82,6 +83,7 @@ mcp = FastMCP(
 # Tool: search_tables
 # ---------------------------------------------------------------------------
 
+
 @mcp.tool()
 def search_tables(
     query: str,
@@ -102,7 +104,9 @@ def search_tables(
         limit: Max results (default 10)
     """
     tools = _get_tools()
-    result = tools.search_tables(query=query, file_id=file_id, year_range=year_range, limit=limit)
+    result = tools.search_tables(
+        query=query, file_id=file_id, year_range=year_range, limit=limit
+    )
 
     # Add action_hint per ideal-tool-design.md section 2d
     candidates = result.get("candidates", [])
@@ -124,6 +128,7 @@ def search_tables(
 # ---------------------------------------------------------------------------
 # Tool: query_table_rows
 # ---------------------------------------------------------------------------
+
 
 @mcp.tool()
 def query_table_rows(
@@ -156,9 +161,15 @@ def query_table_rows(
     """
     tools = _get_tools()
     result = tools.query_table_rows(
-        table_pk=table_pk, file_id=file_id, table_title=table_title,
-        row_label=row_label, column_label=column_label,
-        year=year, year_range=year_range, month=month, limit=limit,
+        table_pk=table_pk,
+        file_id=file_id,
+        table_title=table_title,
+        row_label=row_label,
+        column_label=column_label,
+        year=year,
+        year_range=year_range,
+        month=month,
+        limit=limit,
     )
     rows = result.get("rows", [])
     if rows:
@@ -176,6 +187,7 @@ def query_table_rows(
 # ---------------------------------------------------------------------------
 # Tool: search_ledger  (GOLD PATH — Master Ledger lookup)
 # ---------------------------------------------------------------------------
+
 
 @mcp.tool()
 def search_ledger(
@@ -200,12 +212,15 @@ def search_ledger(
         years: List of years for multi-year comparison (e.g. [1940, 1941])
     """
     tools = _get_tools()
-    result = tools.search_ledger(metric=metric, year=year, period_basis=period_basis, years=years)
+    result = tools.search_ledger(
+        metric=metric, year=year, period_basis=period_basis, years=years
+    )
     return json.dumps(result, default=str)
 
 
 # Tool: extract_values  (SILVER PATH — full table search)
 # ---------------------------------------------------------------------------
+
 
 @mcp.tool()
 def extract_values(
@@ -231,7 +246,9 @@ def extract_values(
         top_k: Number of candidate tables to check (default 2)
     """
     tools = _get_tools()
-    result = tools.extract_values(query=query, metric=metric, year=year, month=month, top_k=top_k)
+    result = tools.extract_values(
+        query=query, metric=metric, year=year, month=month, top_k=top_k
+    )
 
     # Enhance response with confidence + action_hint per ideal-tool-design.md section 2a
     results_list = result.get("results", [])
@@ -274,6 +291,7 @@ def extract_values(
 # Tool: get_time_series  (NEW -- single-query time-series)
 # ---------------------------------------------------------------------------
 
+
 @mcp.tool()
 def get_time_series(
     metric: str,
@@ -304,9 +322,14 @@ def get_time_series(
     """
     tools = _get_tools()
     result = tools.get_time_series(
-        metric=metric, year_start=year_start, year_end=year_end,
-        query=query, file_id=file_id,
-        month_start=month_start, month_end=month_end, top_k=top_k,
+        metric=metric,
+        year_start=year_start,
+        year_end=year_end,
+        query=query,
+        file_id=file_id,
+        month_start=month_start,
+        month_end=month_end,
+        top_k=top_k,
     )
     return json.dumps(result, default=str)
 
@@ -314,6 +337,7 @@ def get_time_series(
 # ---------------------------------------------------------------------------
 # Tool: compute_expression
 # ---------------------------------------------------------------------------
+
 
 @mcp.tool()
 def compute_expression(
@@ -343,6 +367,7 @@ def compute_expression(
 # Tool: get_file_structure
 # ---------------------------------------------------------------------------
 
+
 @mcp.tool()
 def get_file_structure(file_id: str) -> str:
     """List all tables in a bulletin file with titles, row counts, and column counts.
@@ -360,13 +385,16 @@ def get_file_structure(file_id: str) -> str:
             f"Found {len(tables)} tables. Use query_table_rows(table_pk=...) to fetch data from any of them."
         )
     else:
-        result["action_hint"] = "No tables found for this file_id. Check the file_id format (e.g. '1941_01')."
+        result["action_hint"] = (
+            "No tables found for this file_id. Check the file_id format (e.g. '1941_01')."
+        )
     return json.dumps(result, default=str)
 
 
 # ---------------------------------------------------------------------------
 # Tool: get_table_profile
 # ---------------------------------------------------------------------------
+
 
 @mcp.tool()
 def get_table_profile(table_pk: int) -> str:
@@ -384,6 +412,7 @@ def get_table_profile(table_pk: int) -> str:
 # Tool: get_cpi_index
 # ---------------------------------------------------------------------------
 
+
 @mcp.tool()
 def get_cpi_index(year: int, month: int | None = None) -> str:
     """Get CPI-U index value for inflation-adjusted calculations (base: 1982-84=100).
@@ -400,6 +429,7 @@ def get_cpi_index(year: int, month: int | None = None) -> str:
 # ---------------------------------------------------------------------------
 # Tool: get_fiscal_year_bounds
 # ---------------------------------------------------------------------------
+
 
 @mcp.tool()
 def get_fiscal_year_bounds(fiscal_year: int) -> str:
@@ -419,10 +449,24 @@ def get_fiscal_year_bounds(fiscal_year: int) -> str:
 # Entrypoint
 # ---------------------------------------------------------------------------
 
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="OfficeQA Arena MCP SSE Server")
-    parser.add_argument("--host", default=_DEFAULT_HOST, help=f"Bind address (default: {_DEFAULT_HOST})")
-    parser.add_argument("--port", type=int, default=_DEFAULT_PORT, help=f"Listen port (default: {_DEFAULT_PORT})")
+    parser.add_argument(
+        "--host", default=_DEFAULT_HOST, help=f"Bind address (default: {_DEFAULT_HOST})"
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=_DEFAULT_PORT,
+        help=f"Listen port (default: {_DEFAULT_PORT})",
+    )
+    parser.add_argument(
+        "--transport",
+        default="streamable-http",
+        choices=["sse", "streamable-http", "stdio"],
+        help="Transport type (default: streamable-http)",
+    )
     args = parser.parse_args()
 
     # Apply CLI overrides to FastMCP settings (host/port are set at init, not run)
@@ -431,9 +475,14 @@ def main() -> None:
 
     # Eagerly open DB to fail fast on startup
     _get_tools()
-    logger.info("Starting MCP SSE server on %s:%d", args.host, args.port)
+    logger.info(
+        "Starting MCP server on %s:%d with transport=%s",
+        args.host,
+        args.port,
+        args.transport,
+    )
 
-    mcp.run(transport="sse")
+    mcp.run(transport=args.transport)
 
 
 if __name__ == "__main__":
