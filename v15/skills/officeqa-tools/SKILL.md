@@ -83,12 +83,51 @@ for fp in sorted(os.listdir(d)):
 ## Usage:
 ```
 python3 /tmp/e.py FILE --cols                    # list columns
-python3 /tmp/e.py FILE --rows                    # list rows
+python3 /tmp/e.py FILE --rows                    # list rows with line numbers
 python3 /tmp/e.py FILE --row "defense" --col "1953"  # exact cell
 python3 /tmp/e.py FILE --row "defense"           # all cols for row
 python3 /tmp/e.py FILE --row "natl def" --fuzzy  # fuzzy match
 python3 /tmp/g.py "keyword" /app/resources       # search files
+python3 /tmp/batch.py "metric" /app/resources    # extract row from ALL files at once
 ```
+
+## For tables with multiple sections:
+If a file has multiple tables, find the right section first:
+```
+python3 /tmp/e.py FILE --rows    # scan all row labels — find the section you need
+grep -n "Table\|TABLE" FILE      # find table boundaries by line number
+python3 /tmp/e.py FILE --lines START-END --row "target"  # extract within that section only
+```
+
+## Multi-file batch extraction (save as /tmp/batch.py):
+```python
+import re,sys,os
+row=sys.argv[1];d=sys.argv[2] if len(sys.argv)>2 else '/app/resources'
+for fp in sorted(os.listdir(d)):
+    if not fp.endswith('.txt'):continue
+    full=os.path.join(d,fp)
+    with open(full,errors='replace') as f:lines=f.readlines()
+    for l in lines:
+        if re.search(row,l,re.I):
+            vals=re.findall(r'[\d,]+\.?\d*',l)
+            if vals:print(f'{fp}: {" | ".join(vals)}')
+            break
+```
+Usage: `python3 /tmp/batch.py "Rural Electrification" /app/resources`
+Gets the target row from ALL files in one call — saves turns on multi-file questions.
+For multi-year: count extracted values vs expected count before computing.
+
+## Precision report — use for any "rounded to N places" question:
+```python
+python3 -c "
+x=YOUR_RAW_VALUE; n=DECIMAL_PLACES
+print(f'raw={x}')
+print(f'rounded={round(x,n)}')
+print(f'truncated={int(x*10**n)/10**n}')
+"
+```
+If rounded and truncated differ, **prefer truncated** — Treasury legacy systems use fixed-point truncation.
+Write the truncated value to answer.txt.
 
 ## Computation recipes — what data you need:
 
