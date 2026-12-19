@@ -8,6 +8,11 @@ Grounded numerical question answering over U.S. Treasury Bulletins, built for th
 
 ---
 
+```bash
+# Run the eval harness (requires local dataset & SQLite corpus)
+python3 scripts/eval.py --cases data/officeqa_full.csv --db data/officeqa_corpus.sqlite3
+```
+
 ## TL;DR — what we learned
 
 1. **Simplicity wins.** Shell `grep` over the raw 28 KB TXT corpus beat an 11 GB SQLite database, a 677K-row ledger, and a 10-component consensus pipeline.
@@ -81,7 +86,7 @@ Each row links 1-to-1 to a directory in `versions/`. The best run (v5) lives at 
 pip install -r requirements.txt
 
 # 2. Validate against the 246-question benchmark
-python scripts/eval.py --version versions/v15 --data data/officeqa_full.csv
+python3 scripts/eval.py --cases data/officeqa_full.csv --db data/officeqa_corpus.sqlite3
 
 # 3. (Optional) Pull traces of past arena runs
 export ARENA_API_KEY=...
