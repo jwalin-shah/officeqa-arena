@@ -8,6 +8,17 @@ Grounded numerical question answering over U.S. Treasury Bulletins, built for th
 
 ---
 
+## Where did the agent go wrong?
+
+A correct calculation can still answer the wrong question. In the v5 review, 15 of the 31 failed traces examined used the wrong table, row or column.
+
+```text
+Wrong table, row or column   ███████████████   15
+Other failure modes          ████████████████  16
+```
+
+The 48% below describes **those 31 reviewed failures**. The 75% score above covers the full 246-task run. [Read the failure taxonomy and examples](docs/RESEARCH_REPORT.md).
+
 ## TL;DR — what we learned
 
 1. **Simplicity wins.** Shell `grep` over the raw 28 KB TXT corpus beat an 11 GB SQLite database, a 677K-row ledger, and a 10-component consensus pipeline.
